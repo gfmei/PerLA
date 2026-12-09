@@ -1,0 +1,564 @@
+"""
+Rewrite of the HilbertCurve class to support batch-size-based PyTorch inputs.
+
+We keep the original single-point methods:
+    distance_from_point(...)
+    distances_from_points(...)
+    point_from_distance(...)
+    points_from_distances(...)
+
+And add new methods:
+    distances_from_points_batch_torch(...)
+    points_from_distances_batch_torch(...)
+
+The batched encoder runs integer operations on the input device; the batched
+decoder loops over the single-point method.
+"""
+
+import multiprocessing
+from multiprocessing import Pool
+from typing import Iterable, List, Union
+from typing import Tuple
+
+import torch
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Quantise → integer grid
+# ──────────────────────────────────────────────────────────────────────────────
+def quantise_to_grid(
+        xyz: torch.Tensor,  # [..., 3]  float
+        bits: int = 10
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Map *arbitrary-rank* xyz (…) into integers in [0, 2**bits – 1] **per sample**.
+
+    The function:
+      • treats axis 0 as the batch dimension,
+      • compresses *all remaining* point axes into one when computing mins/maxs,
+      • returns `q_xyz`, `span`, `mins` ready for broadcasting.
+
+    Shapes
+    ------
+    xyz: [B, P1, …, Pk, 3]
+    q_xyz : same as xyz but int
+    mins: [B,      1, …, 1, 3]   (k singleton point axes)
+    span: same shape as mins
+    """
+    xyz = xyz.float()
+    max_val = (1 << bits) - 1  # 2**bits – 1
+
+    # axes to reduce = all except batch (0) and xyz (-1)
+    reduce_axes = tuple(range(1, xyz.dim() - 1))
+
+    mins = xyz.amin(dim=reduce_axes, keepdim=True)
+    maxs = xyz.amax(dim=reduce_axes, keepdim=True)
+    span = (maxs - mins).clamp_min_(1e-9)
+
+    q_xyz = ((xyz - mins) / span * max_val).round().long()
+    return q_xyz, span, mins
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# De-quantise ← float grid
+# ──────────────────────────────────────────────────────────────────────────────
+def dequantise_from_grid(
+        quantized: torch.Tensor,  # [..., 3]  int / uint
+        mins: torch.Tensor,  # broadcastable with quantized
+        span: torch.Tensor,  # broadcastable with quantized
+        bits: int = 10
+) -> torch.Tensor:
+    """
+    Recover original xyz values from the integer grid produced by `quantise_to_grid`.
+
+    Assumes `mins` / `span` already have the singleton dimensions that match
+    the point axes of `quantized` (they will if they come straight from
+    `quantise_to_grid`).
+    """
+    # add singleton dims: axis 1, 1, 1, … (right before the xyz dim)
+    while mins.dim() < quantized.dim():
+        mins  = mins.unsqueeze(1)
+        span  = span.unsqueeze(1)
+
+    max_val = (1 << bits) - 1
+    return quantized.float() / max_val * span + mins
+
+
+def _binary_repr(num: int, width: int) -> str:
+    """Return a binary string representation of `num` zero-padded to `width` bits."""
+    return format(num, 'b').zfill(width)
+
+
+def compute_label_centers_and_counts(points_3d: torch.Tensor,  # (B, N, d)
+                                     labels_2d: torch.Tensor,  # (B, N), labels in [0..max_label]
+                                     max_label: int
+                                     ):
+    """
+    Vectorized label-center computation with scatter_add, no Python for loops.
+
+    Returns:
+      centers_3d: (B, max_label+1, d) - the sum of coordinates for each (batch,label),
+                  then divided by count -> final mean coordinate.
+      count_2d:   (B, max_label+1) - number of points having each label in each batch.
+
+    If count=0 for some label, centers_3d[b, label] will be (0,0,...) by default.
+    We'll handle that later (e.g. marking them as "missing").
+    """
+    B, N, d = points_3d.shape
+
+    # 1) Sum of coordinates per (batch, label)
+    sum_of_points = torch.zeros(
+        B, max_label + 1, d,
+        dtype=points_3d.dtype,
+        device=points_3d.device
+    )
+    # 2) Count of points per (batch, label)
+    count_2d = torch.zeros(
+        B, max_label + 1,
+        dtype=points_3d.dtype,
+        device=points_3d.device
+    )
+
+    # -- Scatter-add for sum_of_points --
+    # Expand labels to shape (B, N, d) so each coordinate can be indexed by the label
+    index_sum = labels_2d.unsqueeze(-1).expand(B, N, d)  # (B,N,d)
+    sum_of_points.scatter_add_(
+        dim=1,
+        index=index_sum,  # which label each point belongs to
+        src=points_3d  # the actual coords to add
+    )
+
+    # -- Scatter-add for count_2d --
+    # We just need (B,N) => (B, max_label+1).
+    ones = torch.ones((B, N), dtype=points_3d.dtype, device=points_3d.device)
+    count_2d.scatter_add_(
+        dim=1,
+        index=labels_2d,  # which label each point belongs to
+        src=ones
+    )
+
+    # -- Compute mean = sum / count --
+    denom = count_2d.unsqueeze(-1).clamp_min(1e-10)  # shape (B, max_label+1, 1)
+    centers_3d = sum_of_points / denom  # (B, max_label+1, d)
+    return centers_3d, count_2d
+
+
+class HilbertCurveBatch:
+    """
+    A class to convert between:
+     - one-dimensional distance along a Hilbert curve (an integer 'h'),
+     - and n-dimensional points (x_0, x_1, ..., x_(n-1)), each in [0, 2^p - 1].
+
+    Parameters:
+    - n: number of dimensions (> 0)
+    - p: number of iterations in constructing the Hilbert curve (> 0)
+
+    We consider an n-dimensional hypercube of side length 2^p.
+    This hypercube contains 2^(n*p) discrete points.
+    """
+
+    def __init__(
+            self,
+            p: Union[int, float],
+            n: Union[int, float],
+            n_procs: int = 0
+    ) -> None:
+        """
+        Initialize a Hilbert curve with:
+
+        Args:
+            p (int or float): iterations to use in constructing the Hilbert curve.
+                If float, must be an integer value (p % 1 == 0).
+            n (int or float): number of dimensions.
+                If float, must be an integer value (n % 1 == 0).
+            n_procs (int): number of processes to use for parallel operations:
+                0  = don't use multiprocessing
+                -1 = use all available CPU threads
+                any other positive integer = exact number of processes
+        """
+        # Validate p, n
+        if (p % 1) != 0:
+            raise TypeError("p must be an integer or float convertible to int (p % 1 == 0).")
+        if (n % 1) != 0:
+            raise TypeError("n must be an integer or float convertible to int (n % 1 == 0).")
+
+        self.p = int(p)
+        self.n = int(n)
+
+        if self.p <= 0:
+            raise ValueError(f"p must be > 0, got p={p}")
+        if self.n <= 0:
+            raise ValueError(f"n must be > 0, got n={n}")
+
+        # Hilbert distance range
+        self.min_h = 0
+        self.max_h = 2 ** (self.p * self.n) - 1
+
+        # Coordinate value range in each dimension
+        self.min_x = 0
+        self.max_x = 2 ** self.p - 1
+
+        # Set up number of parallel processes
+        n_procs = int(n_procs)
+        if n_procs == -1:
+            self.n_procs = multiprocessing.cpu_count()
+        elif n_procs == 0:
+            self.n_procs = 0
+        elif n_procs > 0:
+            self.n_procs = n_procs
+        else:
+            raise ValueError(f"n_procs must be >= -1, got {n_procs}")
+
+    # ----------------------------------------------------------------
+    # Internal Helpers
+    # ----------------------------------------------------------------
+    def _hilbert_integer_to_transpose(self, h: int) -> List[int]:
+        """
+        Convert an integer distance `h` into its "transpose" form x,
+        which has n components in [0, 2^p - 1].
+        """
+        h_bit_str = _binary_repr(h, self.p * self.n)
+        # read bits out in groups
+        x = [int(h_bit_str[i::self.n], 2) for i in range(self.n)]
+        return x
+
+    def _transpose_to_hilbert_integer(self, x: Iterable[int]) -> int:
+        """
+        Convert the "transpose" form x back into the Hilbert integer distance.
+        """
+        x_bit_str = [_binary_repr(x[i], self.p) for i in range(self.n)]
+        h_str = ''.join([y[i] for i in range(self.p) for y in x_bit_str])
+        h = int(h_str, 2)
+        return h
+
+    # ----------------------------------------------------------------
+    # Single-Point Methods
+    # ----------------------------------------------------------------
+    def point_from_distance(self, distance: int) -> List[int]:
+        """
+        Return an n-dimensional point [x_0, x_1, ..., x_(n-1)] in [0, 2^p - 1]
+        given a distance along the Hilbert curve.
+        """
+        x = self._hilbert_integer_to_transpose(distance)
+        z = 2 << (self.p - 1)
+
+        # Gray decode by H ^ (H/2)
+        t = x[self.n - 1] >> 1
+        for i in range(self.n - 1, 0, -1):
+            x[i] ^= x[i - 1]
+        x[0] ^= t
+
+        # Undo excess work
+        q = 2
+        while q != z:
+            mask = q - 1
+            for i in range(self.n - 1, -1, -1):
+                if x[i] & q:
+                    # invert
+                    x[0] ^= mask
+                else:
+                    # exchange
+                    t = (x[0] ^ x[i]) & mask
+                    x[0] ^= t
+                    x[i] ^= t
+            q <<= 1
+
+        return x
+
+    def distance_from_point(self, point: Iterable[int]) -> int:
+        """
+        Return the Hilbert distance (int) for a single nD point in [0, 2^p - 1].
+        """
+        pt = [int(el) for el in point]
+
+        # Basic checks
+        if any((el < self.min_x or el > self.max_x) for el in pt):
+            raise ValueError(f"Point {pt} has coords outside [0, {self.max_x}]")
+
+        m = 1 << (self.p - 1)
+        q = m
+
+        # Inverse "undo excess work"
+        while q > 1:
+            mask = q - 1
+            for i in range(self.n):
+                if pt[i] & q:
+                    pt[0] ^= mask
+                else:
+                    tmp = (pt[0] ^ pt[i]) & mask
+                    pt[0] ^= tmp
+                    pt[i] ^= tmp
+            q >>= 1
+
+        # Gray encode
+        for i in range(1, self.n):
+            pt[i] ^= pt[i - 1]
+
+        t = 0
+        q = m
+        while q > 1:
+            if pt[self.n - 1] & q:
+                t ^= q - 1
+            q >>= 1
+
+        for i in range(self.n):
+            pt[i] ^= t
+
+        # Convert back
+        distance = self._transpose_to_hilbert_integer(pt)
+        return distance
+
+    def points_from_distances(
+            self,
+            distances: Iterable[int],
+    ) -> List[List[int]]:
+        """
+        Convert an iterable of Hilbert distances into an iterable of points, each length n.
+        """
+        # Basic checks
+        for d in distances:
+            if d < self.min_h or d > self.max_h:
+                raise ValueError(f"Distance {d} is outside [0, {self.max_h}]")
+
+        # Possibly parallelize
+        if self.n_procs == 0:
+            return [self.point_from_distance(d) for d in distances]
+        else:
+            with Pool(self.n_procs) as pool:
+                return pool.map(self.point_from_distance, distances)
+
+    def distances_from_points(
+            self,
+            points: Iterable[Iterable[int]],
+    ) -> List[int]:
+        """
+        Convert an iterable of nD points into an iterable of Hilbert distances.
+        """
+        # Possibly parallelize
+        if self.n_procs == 0:
+            return [self.distance_from_point(pt) for pt in points]
+        else:
+            with Pool(self.n_procs) as pool:
+                return pool.map(self.distance_from_point, points)
+
+    # ----------------------------------------------------------------
+    # Batch Methods (PyTorch)
+    # ----------------------------------------------------------------
+    def distances_from_points_batch(self, points_3d: torch.Tensor) -> torch.Tensor:
+        """
+        Return distances along the Hilbert curve for a batch of points (PyTorch version).
+
+        Args:
+            points_3d: torch.Tensor of shape (B, N, n),
+                       where self.n = n, each coordinate in [0, 2^p - 1].
+
+        Returns:
+            distances_2d: torch.Tensor of shape (B, N),
+                          each entry is the Hilbert distance in [0, 2^(p*n)-1].
+        """
+        if points_3d.dim() != 3:
+            raise ValueError("points_3d must have shape (B, N, n).")
+        B, N, dims = points_3d.shape
+        if dims != self.n:
+            raise ValueError(f"points_3d.shape[-1]={dims} != self.n={self.n}")
+
+        if self.p * self.n > 63:
+            raise ValueError("Batched Hilbert distances must fit in signed int64")
+        points = points_3d.to(torch.long)
+        if bool(((points < self.min_x) | (points > self.max_x)).any()):
+            raise ValueError(f"Point coordinates must lie in [0, {self.max_x}]")
+        coordinates = list(points.unbind(-1))
+        # Skilling's inverse undo and Gray encoding, vectorized over points.
+        for bit in range(self.p - 1, 0, -1):
+            q = 1 << bit
+            mask = q - 1
+            for axis in range(self.n):
+                invert = (coordinates[axis] & q).ne(0)
+                exchange = (coordinates[0] ^ coordinates[axis]) & mask
+                coordinates[0] = coordinates[0] ^ torch.where(invert, mask, exchange)
+                if axis:
+                    coordinates[axis] = coordinates[axis] ^ torch.where(invert, 0, exchange)
+        for axis in range(1, self.n):
+            coordinates[axis] = coordinates[axis] ^ coordinates[axis - 1]
+        correction = torch.zeros_like(coordinates[0])
+        for bit in range(self.p - 1, 0, -1):
+            q = 1 << bit
+            correction = correction ^ torch.where((coordinates[-1] & q).ne(0), q - 1, 0)
+        coordinates = [coordinate ^ correction for coordinate in coordinates]
+        distance = torch.zeros_like(correction)
+        for bit in range(self.p - 1, -1, -1):
+            for coordinate in coordinates:
+                distance = (distance << 1) | ((coordinate >> bit) & 1)
+        return distance
+
+    def points_from_distances_batch(self, distances_2d: torch.Tensor) -> torch.Tensor:
+        """
+        Return nD points from a batch of Hilbert distances (PyTorch version).
+
+        Args:
+            distances_2d: torch.Tensor of shape (B, N),
+                          each entry in [0, 2^(p*n)-1].
+
+        Returns:
+            points_3d: torch.Tensor of shape (B, N, n),
+                       each coordinate in [0, 2^p - 1].
+        """
+        if distances_2d.dim() != 2:
+            raise ValueError("distances_2d must have shape (B, N).")
+        B, N = distances_2d.shape
+
+        # Flatten to (B*N,)
+        dist_1d = distances_2d.view(-1).tolist()
+        # Convert distances -> points (list of lists)
+        points_list = self.points_from_distances(dist_1d)
+        # Convert to torch tensor of shape (B*N, n)
+        points_2d = torch.tensor(points_list, dtype=torch.long, device=distances_2d.device)
+        # Reshape to (B, N, n)
+        points_3d = points_2d.reshape(B, N, self.n)
+        return points_3d
+
+    # ----------------------------------------------------------------
+    # Approx Label-Aware Sort (Single-Pass)
+    # ----------------------------------------------------------------
+    def distances_from_points_label_batch_torch(
+            self,
+            points_3d: torch.Tensor,
+            labels_2d: torch.Tensor,
+            label_offset: int = None
+    ):
+        """
+        Per-batch approximate label-aware sorting:
+          1) Distances from points -> Hilbert distance (B, N).
+          2) combined_dist = label_offset * label + distance  (shape = (B, N))
+          3) Sort along dim=1 (independently for each batch).
+          4) Reorder points, labels, and distances accordingly.
+
+        Args:
+            points_3d: (B, N, n) integer coordinates in [0, 2^p - 1].
+            labels_2d: (B, N) integer labels.
+            label_offset: Large integer offset so that label is the first sorting key.
+                          If None, we default to 2^(p*n)+1 to ensure disjoint label blocks.
+
+        Returns:
+            sorted_points_3d: (B, N, n) re-ordered points within each batch
+            sorted_labels_2d: (B, N) re-ordered labels within each batch
+            sorted_distances_2d: (B, N) Hilbert distances for the new ordering
+        """
+
+        if points_3d.dim() != 3:
+            raise ValueError("points_3d must have shape (B, N, n).")
+        if labels_2d.dim() != 2:
+            raise ValueError("labels_2d must have shape (B, N).")
+        if points_3d.shape[:2] != labels_2d.shape:
+            raise ValueError("points_3d and labels_2d must match in their (B, N) dimensions.")
+
+        B, N, dims = points_3d.shape
+        if dims != self.n:
+            raise ValueError(f"points_3d.shape[2] ({dims}) != self.n ({self.n}).")
+
+        # 1) Compute Hilbert distances for each (B, N) point
+        dists_2d = self.distances_from_points_batch(points_3d)  # shape (B, N)
+
+        # Default offset = bigger than the largest possible Hilbert distance
+        # => ensures each label block is non-overlapping.
+        if label_offset is None:
+            # 2^(p*n) is the maximum Hilbert distance + 1
+            label_offset = 2 ** (self.p * self.n) + 1
+
+        # 2) Compute the combined metric: label_offset * label + distance
+        #    shape: (B, N)
+        combined_dist = label_offset * labels_2d + dists_2d
+
+        return combined_dist
+
+    def distances_from_points_label_center_batch_torch(
+            self,
+            points_3d: torch.Tensor,  # (B, N, d)
+            labels_2d: torch.Tensor,  # (B, N)
+            label_offset: int | None = None,
+    ):
+        """
+        Vectorised label-aware ordering WITHOUT an explicit block-ID.
+        Returns the 1-D combined key; you can sort/gather right after.
+        """
+
+        # ----------- basic checks ------------------------------------------------
+        if points_3d.dim() != 3 or labels_2d.dim() != 2:
+            raise ValueError("points_3d (B,N,d) and labels_2d (B,N) required.")
+        if points_3d.shape[:2] != labels_2d.shape:
+            raise ValueError("Mismatch in (B,N) between points_3d and labels_2d.")
+        B, N, d = points_3d.shape
+        if d != self.n:
+            raise ValueError(f"points_3d dim {d} ≠ Hilbert dim {self.n}.")
+
+        # ----------- 1) centres & counts ----------------------------------------
+        L = labels_2d.max().item() + 1
+        centres_3d, counts = compute_label_centers_and_counts(
+            points_3d, labels_2d, L - 1)  # (B,L,d), (B,L)
+
+        # ----------- 2) Hilbert distances ---------------------------------------
+        pt_dist = self.distances_from_points_batch(points_3d)  # (B,N)
+        ctr_dist = self.distances_from_points_batch(centres_3d)  # (B,L)
+        ctr_dist = ctr_dist.float()
+        ctr_dist[counts == 0] = 1e9  # push missing labels last
+
+        # ----------- 3) look up each point’s coarse key --------------------------
+        ctr_of_pt = torch.gather(ctr_dist, 1, labels_2d)  # (B,N)
+
+        # ----------- 4) fuse two keys -------------------------------------------
+        if label_offset is None:
+            # guarantee > max(pt_dist) for every batch
+            label_offset = pt_dist.max(dim=1, keepdim=True).values + 1
+
+        combined = ctr_of_pt * label_offset + pt_dist  # (B,N)
+        return combined
+
+    # -----------------------------------------------------------------------
+    # Approximate kNN with NO for-loop over queries
+    # -----------------------------------------------------------------------
+    def approx_knn_hilbert_batch(self, p_pcds, q_pcds, p_l, q_l, K=8, search_window=32, label_offset=1):
+        """
+        Find K distinct source neighbors per query by label-aware Hilbert keys.
+
+        Source and query coordinates must use the same integer grid. Search
+        only sorted source keys so dense query clusters cannot displace source
+        candidates. This is approximate in Euclidean space, not in key space.
+
+        Returns:
+          neighbors_points: (B, N_q, K, 3)
+          source_indices:   (B, N_q, K), indices into P, never Q
+          same_label_mask:  (B, N_q, K)
+        """
+        B, N_p, _ = p_pcds.shape
+        if not 1 <= K <= N_p:
+            raise ValueError(f"K must be between 1 and the source count ({N_p}), got {K}")
+        combined_points = torch.cat([p_pcds, q_pcds], dim=1)
+        combined_labels = torch.cat([p_l, q_l], dim=1)
+        keys = self.distances_from_points_label_center_batch_torch(
+            combined_points, combined_labels, label_offset=label_offset
+        )
+        source_keys, source_order = keys[:, :N_p].sort(dim=1)
+        query_keys = keys[:, N_p:].contiguous()
+        insertion = torch.searchsorted(source_keys, query_keys)
+
+        # Candidate window around each query; shifted at the boundaries.
+        width = min(N_p, max(search_window, 2 * K))
+        starts = (insertion - width // 2).clamp(0, N_p - width)
+        ranks = starts.unsqueeze(-1) + torch.arange(width, device=p_pcds.device)
+        batch = torch.arange(B, device=p_pcds.device)[:, None, None]
+        candidate_keys = source_keys[batch, ranks]
+        candidate_indices = source_order[batch, ranks]
+        nearest = (candidate_keys - query_keys.unsqueeze(-1)).abs().topk(
+            K, dim=-1, largest=False
+        ).indices
+        topk_orig_idx = candidate_indices.gather(2, nearest)
+        neighbors_points = p_pcds[batch, topk_orig_idx]
+        same_label_mask = (p_l[batch, topk_orig_idx] == q_l.unsqueeze(-1)).long()
+
+        return neighbors_points, topk_orig_idx, same_label_mask
+
+    def __str__(self):
+        return f"HilbertCurveBatch(p={self.p}, n={self.n}, n_procs={self.n_procs})"
+
+    def __repr__(self):
+        return self.__str__()
